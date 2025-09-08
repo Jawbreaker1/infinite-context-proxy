@@ -1,0 +1,99 @@
+# Infinite Context Proxy — config.yaml
+#
+# Phase 1 focuses on code-generation with RAG.
+# You can keep multiple repos indexed; set paths here.
+#
+# Tokens are approximated using tiktoken (cl100k_base). For non-OpenAI models
+# this is a reasonable estimate. Adjust budgets to taste.
+
+model:
+  # LM Studio (OpenAI-compatible) server settings
+  base_url: "http://127.0.0.1:1234/v1"
+  # The model name LM Studio exposes (e.g., "gpt-oss-20b" or similar)
+  name: "gpt-oss-20b"
+
+defaults:
+  # Stable decoding defaults to isolate proxy effects
+  temperature: 0.0
+  max_tokens: 4096
+  top_p: 1.0
+  stream: true
+
+budgets:
+  # Hard upper bound for message packing (input side)
+  # This should be <= the model's max context (e.g., 64k, 128k, 200k)
+  # We'll approximate token lengths; keep a margin for safety.
+  max_input_tokens: 70000
+  margin_tokens: 3500
+
+  # Category caps inside the packer (soft, enforced by trimming)
+  system_tokens_cap: 2000
+  history_tokens_cap: 5000
+  retrieved_tokens_cap: 50000
+
+retrieval:
+  # Embedding backend and model. For offline use, sentence-transformers is best.
+  # Recommended: "intfloat/e5-large-v2" or "intfloat/e5-base-v2"
+  embedding_provider: "sentence_transformers"
+  embedding_model: "intfloat/e5-large-v2"
+
+  # Chroma config
+  chroma_persist_dir: "./.chroma"
+  collection: "code_chunks"
+
+  # Search parameters
+  hybrid_bm25: false           # set true if you also want BM25 scoring (optional)
+  top_k: 20                    # retrieve this many, then re-rank
+  keep_k: 12                   # after re-ranking, keep best N (8–12 suggested)
+
+  # Chunking settings (used by the indexer)
+  chunk_target_tokens: 1000    # ~800–1200 target
+  chunk_overlap_tokens: 120
+
+paths:
+  # Repositories or folders to index. Relative paths are resolved from repo root.
+  repos:
+    - "./"   # change to your codebase root(s), can be many entries
+
+  # Files/folders to ignore while walking
+  ignore_globs:
+    - "**/.git/**"
+    - "**/.venv/**"
+    - "**/node_modules/**"
+    - "**/dist/**"
+    - "**/build/**"
+    - "**/.pytest_cache/**"
+    - "**/__pycache__/**"
+
+  # File extensions considered as code/docs for retrieval
+  include_exts:
+    - ".py"
+    - ".js"
+    - ".ts"
+    - ".tsx"
+    - ".jsx"
+    - ".java"
+    - ".go"
+    - ".rs"
+    - ".cpp"
+    - ".hpp"
+    - ".c"
+    - ".h"
+    - ".cs"
+    - ".md"
+    - ".txt"
+    - ".yml"
+    - ".yaml"
+    - ".json"
+    - ".toml"
+    - ".ini"
+    - ".sh"
+    - ".ps1"
+    - ".rb"
+    - ".php"
+    - ".swift"
+    - ".kt"
+
+logging:
+  path: "./logs/proxy.log"
+  level: "INFO"

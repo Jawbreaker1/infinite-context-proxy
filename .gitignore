@@ -1,0 +1,23 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+
+# Project artifacts
+.chroma/
+logs/
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
+
+# Misc
+dist/
+build/
+node_modules/
