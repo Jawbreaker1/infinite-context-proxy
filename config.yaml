@@ -8,9 +8,9 @@
 
 model:
   # LM Studio (OpenAI-compatible) server settings
-  base_url: "http://127.0.0.1:1234/v1"
+  base_url: "http://192.168.50.212:1234/v1"
   # The model name LM Studio exposes (e.g., "gpt-oss-20b" or similar)
-  name: "gpt-oss-20b"
+  name: "openai/gpt-oss-20b"
 
 defaults:
   # Stable decoding defaults to isolate proxy effects
@@ -18,6 +18,13 @@ defaults:
   max_tokens: 4096
   top_p: 1.0
   stream: true
+
+# HTTP timeouts for upstream LM Studio calls (seconds)
+timeouts:
+  connect: 5.0
+  read: 600.0
+  write: 30.0
+  pool: 5.0
 
 budgets:
   # Hard upper bound for message packing (input side)
@@ -31,11 +38,24 @@ budgets:
   history_tokens_cap: 5000
   retrieved_tokens_cap: 50000
 
+# Packer policy
+packing:
+  # Skip RAG on turns where tool handshakes are active (assistant.tool_calls / tool)
+  skip_when_tools_present: true
+  history_policy:
+    keep_last_n_user: 1
+    # Informational only (the packer preserves tool handshakes via segmenting)
+    keep_all_tool_turns: true
+
 retrieval:
   # Embedding backend and model. For offline use, sentence-transformers is best.
   # Recommended: "intfloat/e5-large-v2" or "intfloat/e5-base-v2"
   embedding_provider: "sentence_transformers"
   embedding_model: "intfloat/e5-large-v2"
+
+  # Embedding performance knobs
+  embed_batch_size: 64
+  device: auto   # auto|cpu|cuda|mps
 
   # Chroma config
   chroma_persist_dir: "./.chroma"
@@ -46,6 +66,10 @@ retrieval:
   top_k: 20                    # retrieve this many, then re-rank
   keep_k: 12                   # after re-ranking, keep best N (8–12 suggested)
 
+  # Scoring filters (used by retriever; harmless if ignored)
+  min_relevance: 0.15
+  per_file_limit: 3
+
   # Chunking settings (used by the indexer)
   chunk_target_tokens: 1000    # ~800–1200 target
   chunk_overlap_tokens: 120
@@ -54,6 +78,9 @@ paths:
   # Repositories or folders to index. Relative paths are resolved from repo root.
   repos:
     - "./"   # change to your codebase root(s), can be many entries
+
+  # Skip overly large files during indexing (bytes)
+  max_file_bytes: 2000000
 
   # Files/folders to ignore while walking
   ignore_globs:
@@ -97,3 +124,5 @@ paths:
 logging:
   path: "./logs/proxy.log"
   level: "INFO"
+  # If supported by the logger, write incoming_body.json / packed_payload.json
+  dump_payloads: false
