@@ -188,7 +188,15 @@ async def stream_upstream(endpoint: str, payload: Dict[str, Any], headers: Dict[
                 return
 
 async def stream_chat_as_responses(endpoint: str, payload: Dict[str, Any], headers: Dict[str, str], request_id: str):
-    """Translate upstream Chat Completions SSE to Responses SSE events, with robust logging."""
+    """Translate upstream Chat Completions SSE to CodexCLI Responses SSE events.
+
+    Emits JSON objects with a required "type" field inside the SSE data:
+      - {"type":"response.created","response":{"id":...,"model":...}}
+      - {"type":"response.output_text.delta","delta": "..."}
+      - {"type":"response.output_item.done","item": { ... }} for function calls or full messages
+      - {"type":"response.failed","response": {"error": {...}}}
+      - {"type":"response.completed","response": {"id": ...}}
+    """
     url = build_upstream_url(endpoint)
     LOGGER.log_event("responses_upstream_connecting", {"endpoint": endpoint, "url": url, "request_id": request_id})
     try:
@@ -198,7 +206,10 @@ async def stream_chat_as_responses(endpoint: str, payload: Dict[str, Any], heade
                 LOGGER.log_event("responses_upstream_connected", {"endpoint": endpoint, "request_id": request_id, "status": r.status_code, "content_type": ctype})
 
                 response_id = request_id
-                created_payload = {"id": response_id, "model": payload.get("model") or MODEL_NAME}
+                created_payload = {
+                    "type": "response.created",
+                    "response": {"id": response_id, "model": payload.get("model") or MODEL_NAME},
+                }
                 # Emit created AFTER successful connect so we don't fake a working stream
                 yield b"event: response.created\n"
                 yield f"data: {json.dumps(created_payload)}\n\n".encode("utf-8")
@@ -207,10 +218,15 @@ async def stream_chat_as_responses(endpoint: str, payload: Dict[str, Any], heade
                     text = await r.aread()
                     err_text = text.decode("utf-8", "replace") if isinstance(text, (bytes, bytearray)) else str(text)
                     LOGGER.log_event("responses_upstream_non_200", {"endpoint": endpoint, "request_id": request_id, "status": r.status_code, "body_len": len(err_text)})
-                    yield b"event: response.error\n"
-                    yield f"data: {json.dumps({'error': {'message': err_text, 'type': 'upstream_error', 'status': r.status_code}})}\n\n".encode("utf-8")
+                    yield b"event: response.failed\n"
+                    fail_payload = {
+                        "type": "response.failed",
+                        "response": {"error": {"message": err_text, "type": "upstream_error", "status": r.status_code}},
+                    }
+                    yield f"data: {json.dumps(fail_payload)}\n\n".encode("utf-8")
                     yield b"event: response.completed\n"
-                    yield f"data: {json.dumps({'id': response_id})}\n\n".encode("utf-8")
+                    done_payload = {"type": "response.completed", "response": {"id": response_id}}
+                    yield f"data: {json.dumps(done_payload)}\n\n".encode("utf-8")
                     return
 
                 if not ctype.startswith("text/event-stream"):
@@ -221,19 +237,36 @@ async def stream_chat_as_responses(endpoint: str, payload: Dict[str, Any], heade
                         obj = {}
                     LOGGER.log_event("responses_upstream_non_sse", {"endpoint": endpoint, "request_id": request_id})
                     choices = obj.get("choices") or []
+                    assistant_text = ""
                     if choices:
                         msg = choices[0].get("message") or {}
                         content_full = msg.get("content") or ""
                         if isinstance(content_full, str) and content_full:
+                            assistant_text = content_full
                             yield b"event: response.output_text.delta\n"
-                            yield f"data: {json.dumps({'index': 0, 'delta': content_full})}\n\n".encode("utf-8")
+                            delta_payload = {"type": "response.output_text.delta", "delta": content_full}
+                            yield f"data: {json.dumps(delta_payload)}\n\n".encode("utf-8")
+                    # Emit a final full message as an output item, then completed
+                    if assistant_text:
+                        item = {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": assistant_text}],
+                        }
+                        yield b"event: response.output_item.done\n"
+                        yield f"data: {json.dumps({'type': 'response.output_item.done', 'item': item})}\n\n".encode("utf-8")
                     yield b"event: response.completed\n"
-                    yield f"data: {json.dumps({'id': response_id})}\n\n".encode("utf-8")
+                    done_payload = {"type": "response.completed", "response": {"id": response_id}}
+                    yield f"data: {json.dumps(done_payload)}\n\n".encode("utf-8")
                     return
 
                 # SSE streaming path
                 buf = ""
                 first_delta_logged = False
+                assistant_agg = []
+                emitted_final_item = False
+                # tool call aggregation state
+                tool_call_state = {"active": False, "name": None, "args": [], "call_id": None}
                 try:
                     async for chunk in r.aiter_bytes():
                         try:
@@ -246,8 +279,20 @@ async def stream_chat_as_responses(endpoint: str, payload: Dict[str, Any], heade
                             data_lines = [line[6:] for line in block.splitlines() if line.startswith("data: ")]
                             for data in data_lines:
                                 if data.strip() == "[DONE]":
+                                    # If we had a normal assistant message and never emitted a final item, emit it now
+                                    if assistant_agg and not tool_call_state["active"] and not emitted_final_item:
+                                        item = {
+                                            "type": "message",
+                                            "role": "assistant",
+                                            "content": [{"type": "output_text", "text": "".join(assistant_agg)}],
+                                        }
+                                        yield b"event: response.output_item.done\n"
+                                        yield f"data: {json.dumps({'type': 'response.output_item.done', 'item': item})}\n\n".encode("utf-8")
+                                        emitted_final_item = True
+
                                     yield b"event: response.completed\n"
-                                    yield f"data: {json.dumps({'id': response_id})}\n\n".encode("utf-8")
+                                    done_payload = {"type": "response.completed", "response": {"id": response_id}}
+                                    yield f"data: {json.dumps(done_payload)}\n\n".encode("utf-8")
                                     return
                                 try:
                                     obj = json.loads(data)
@@ -256,22 +301,65 @@ async def stream_chat_as_responses(endpoint: str, payload: Dict[str, Any], heade
                                 choices = obj.get("choices") or []
                                 if choices:
                                     delta = choices[0].get("delta") or {}
-                                    text_piece = delta.get("content") or delta.get("reasoning")
+                                    # Stream assistant text
+                                    text_piece = delta.get("content")
                                     if isinstance(text_piece, str) and text_piece:
+                                        assistant_agg.append(text_piece)
                                         if not first_delta_logged:
                                             LOGGER.log_event("responses_first_delta", {"endpoint": endpoint, "request_id": request_id})
                                             first_delta_logged = True
                                         yield b"event: response.output_text.delta\n"
-                                        yield f"data: {json.dumps({'index': 0, 'delta': text_piece})}\n\n".encode("utf-8")
+                                        yield f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': text_piece})}\n\n".encode("utf-8")
+
+                                    # Accumulate tool call fragments if present
+                                    tcs = delta.get("tool_calls")
+                                    if isinstance(tcs, list) and tcs:
+                                        tool_call_state["active"] = True
+                                        tc0 = tcs[0] or {}
+                                        if tool_call_state["call_id"] is None:
+                                            tc_id = tc0.get("id")
+                                            if isinstance(tc_id, str) and tc_id:
+                                                tool_call_state["call_id"] = tc_id
+                                        fn = tc0.get("function") or {}
+                                        name = fn.get("name")
+                                        if isinstance(name, str) and name:
+                                            tool_call_state["name"] = name
+                                        args_fragment = fn.get("arguments")
+                                        if isinstance(args_fragment, str) and args_fragment:
+                                            tool_call_state["args"].append(args_fragment)
+
+                                    # On finish, emit a final item depending on the reason
+                                    finish = choices[0].get("finish_reason")
+                                    if isinstance(finish, str) and finish:
+                                        if finish == "tool_calls" and tool_call_state["active"]:
+                                            item = {
+                                                "type": "function_call",
+                                                "name": tool_call_state["name"] or "",
+                                                "arguments": "".join(tool_call_state["args"]),
+                                                "call_id": tool_call_state["call_id"] or "",
+                                            }
+                                            yield b"event: response.output_item.done\n"
+                                            yield f"data: {json.dumps({'type': 'response.output_item.done', 'item': item})}\n\n".encode("utf-8")
+                                            emitted_final_item = True
+                                        elif finish == "stop":
+                                            if assistant_agg and not emitted_final_item:
+                                                item = {
+                                                    "type": "message",
+                                                    "role": "assistant",
+                                                    "content": [{"type": "output_text", "text": "".join(assistant_agg)}],
+                                                }
+                                                yield b"event: response.output_item.done\n"
+                                                yield f"data: {json.dumps({'type': 'response.output_item.done', 'item': item})}\n\n".encode("utf-8")
+                                                emitted_final_item = True
                 except asyncio.CancelledError:
                     LOGGER.log_event("responses_client_cancelled", {"endpoint": endpoint, "request_id": request_id})
                     return
     except Exception as e:
         LOGGER.log_event("responses_upstream_connect_error", {"endpoint": endpoint, "request_id": request_id, "error": f"{type(e).__name__}: {e}"})
-        yield b"event: response.error\n"
-        yield f"data: {json.dumps({'error': {'message': str(e), 'type': 'upstream_connect_error'}})}\n\n".encode("utf-8")
+        yield b"event: response.failed\n"
+        yield f"data: {json.dumps({'type':'response.failed','response': {'error': {'message': str(e), 'type': 'upstream_connect_error'}}})}\n\n".encode("utf-8")
         yield b"event: response.completed\n"
-        yield f"data: {json.dumps({'id': request_id})}\n\n".encode("utf-8")
+        yield f"data: {json.dumps({'type':'response.completed','response': {'id': request_id}})}\n\n".encode("utf-8")
         return
 
 @app.post("/v1/chat/completions")
@@ -361,7 +449,9 @@ def messages_from_responses_body(body: Dict[str, Any]) -> List[Dict[str, Any]]:
       - {"messages": [...]} (already chat-shaped)
       - {"input": "..."} (simple string)
       - {"input": [{"role":"user","content":[{type,text}...]} , ...]}
-      - {"input": [{"type":"text"|"input_text","text":"..."}, ...]} (no role → assume user)
+      - {"input": [{"type":"input_text","text":"..."}, ...]} (no role → assume user)
+      - {"input": [{"type":"function_call_output","call_id":"...","output":{...}}]}
+        → maps to a Chat Completions tool message with tool_call_id
     """
     msgs = body.get("messages")
     if isinstance(msgs, list) and msgs:
@@ -392,9 +482,11 @@ def messages_from_responses_body(body: Dict[str, Any]) -> List[Dict[str, Any]]:
 
     # Case 2: list input – could be a list of messages or parts
     if isinstance(inp, list):
-        # If items look like messages with roles, map them
+        # Two shapes possible: a list of message-like dicts with roles, or a list of
+        # ResponseInputItem objects tagged by "type" (Responses API), or a flat list of parts.
         looks_like_messages = any(isinstance(it, dict) and it.get("role") for it in inp)
-        if looks_like_messages:
+        looks_like_tagged = any(isinstance(it, dict) and it.get("type") for it in inp)
+        if looks_like_messages and not looks_like_tagged:
             for m in inp:
                 if not isinstance(m, dict):
                     continue
@@ -402,8 +494,35 @@ def messages_from_responses_body(body: Dict[str, Any]) -> List[Dict[str, Any]]:
                 content = m.get("content")
                 text = parts_to_text(content)
                 out.append({"role": role, "content": text})
+        elif looks_like_tagged:
+            for it in inp:
+                if not isinstance(it, dict):
+                    continue
+                ty = (it.get("type") or "").lower()
+                if ty == "message":
+                    role = it.get("role") or "user"
+                    content = it.get("content")
+                    text = parts_to_text(content)
+                    out.append({"role": role, "content": text})
+                elif ty in ("function_call_output", "custom_tool_call_output", "mcp_tool_call_output"):
+                    call_id = it.get("call_id") or it.get("id") or ""
+                    output = it.get("output")
+                    # Some schemas wrap output as {success, content}
+                    if isinstance(output, dict):
+                        tool_text = output.get("content") or ""
+                    else:
+                        tool_text = output or ""
+                    if not isinstance(tool_text, str):
+                        tool_text = str(tool_text)
+                    msg = {"role": "tool", "content": tool_text}
+                    if call_id:
+                        msg["tool_call_id"] = call_id
+                    out.append(msg)
+                else:
+                    # Unknown item; ignore
+                    pass
         else:
-            # Otherwise treat as a list of content parts for a single user turn
+            # Treat as a list of content parts for a single user turn
             text = parts_to_text(inp)
             if text:
                 out.append({"role": "user", "content": text})
