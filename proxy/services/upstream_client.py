@@ -22,10 +22,12 @@ class UpstreamClient:
     def build_url(self, endpoint: str) -> str:
         ep = _normalize_endpoint(endpoint)
         base = self.base_url.rstrip("/")
-        # If base already ends with /v1, do not add another /v1
+        # If base already ends with /v1, avoid duplicating it when ep also starts with /v1
         if base.endswith("/v1"):
+            if ep.startswith("/v1/"):
+                ep = ep[3:]  # strip leading '/v1'
             return f"{base}{ep}"
-        # Otherwise, ensure /v1 is present once
+        # Otherwise, ensure /v1 is present exactly once
         if ep.startswith("/v1/"):
             return f"{base}{ep}"
         return f"{base}/v1{ep}"
@@ -41,4 +43,3 @@ class UpstreamClient:
         url = self.build_url(endpoint)
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             return await client.post(url, headers=headers, json=json)
-

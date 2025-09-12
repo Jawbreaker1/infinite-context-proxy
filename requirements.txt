@@ -5,3 +5,4 @@ httpx
 chromadb
 sentence-transformers
 tiktoken
+pytest-asyncio

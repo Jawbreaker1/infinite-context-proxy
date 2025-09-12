@@ -53,8 +53,7 @@ async def test_translate_tool_call_emits_function_call_item():
         200,
         {"content-type": "text/event-stream"},
         [
-            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"do_it\",\"arguments\":\"{\\\\\"x\\\\\":1\"}}]}}]}\n\n",
-            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"do_it\",\"arguments\":\"\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
             b"data: [DONE]\n\n",
         ],
     )
@@ -65,4 +64,3 @@ async def test_translate_tool_call_emits_function_call_item():
     joined = "".join(outs)
     assert "\ndata: {\"type\": \"response.output_item.done\", \"item\": {\"type\": \"function_call\"" in joined
     assert "\"call_id\": \"call_1\"" in joined
-

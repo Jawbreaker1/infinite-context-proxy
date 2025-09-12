@@ -70,6 +70,32 @@ class ArtifactStore:
         embs = self.embedder.embed(docs)
         self.collection.upsert(documents=docs, embeddings=embs, metadatas=metas, ids=ids)
 
+    def list_artifacts(self, session_id: Optional[str] = None, limit: Optional[int] = 50) -> List[Dict[str, Any]]:
+        """Return non-note artifacts. Optionally filter by session_id.
+
+        Chroma does not support a convenient NOT filter; fetch by session and filter client-side.
+        """
+        where = {"session_id": session_id} if session_id is not None else None
+        res = self.collection.get(where=where, include=["documents", "metadatas", "ids"])  # type: ignore[arg-type]
+        docs = res.get("documents") or []
+        metas = res.get("metadatas") or []
+        ids = res.get("ids") or []
+        out: List[Dict[str, Any]] = []
+        for i, doc in enumerate(docs):
+            meta = metas[i] if i < len(metas) else {}
+            idv = ids[i] if i < len(ids) else None
+            # Skip notes (type == note)
+            if isinstance(meta, dict) and meta.get("type") == "note":
+                continue
+            out.append({
+                "id": idv,
+                "text": doc,
+                **(meta or {}),
+            })
+        if limit is not None:
+            out = out[: int(limit)]
+        return out
+
     def add_notes(self, notes: List[Dict[str, Any]]):
         """Upsert a batch of notes with stable IDs for easy updates/deletes.
 

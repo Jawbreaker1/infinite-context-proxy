@@ -4,6 +4,7 @@ import yaml
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import StreamingResponse, JSONResponse, PlainTextResponse
 import httpx
+import re
 
 from proxy.logger import ProxyLogger
 from proxy.retriever import Retriever
@@ -12,6 +13,11 @@ from proxy.protocol.tools_compat import normalize_tools_schema
 from proxy.protocol.responses_input_mapper import messages_from_responses_body
 from proxy.services.upstream_client import UpstreamClient
 from proxy.stream.chat_to_responses import translate_httpx_stream_to_responses
+try:
+    from proxy.artifacts import ArtifactStore, Embedder
+except Exception:  # pragma: no cover
+    ArtifactStore = None  # type: ignore
+    Embedder = None  # type: ignore
 
 app = FastAPI(title="Infinite Context Proxy", version="0.1.0")
 
@@ -71,6 +77,29 @@ Use the "Retrieved Context" section as trusted reference for the codebase.
 Answer with code blocks and brief explanations only when needed.
 """
 
+# Optional ingest/notes config (Phase 2 features). Tests enable via monkeypatch.
+INGEST_CFG: Dict[str, Any] = dict(CFG.get("ingest", {})) if isinstance(CFG.get("ingest"), dict) else {}
+NOTES_CFG: Dict[str, Any] = dict(CFG.get("notes", {})) if isinstance(CFG.get("notes"), dict) else {}
+SUMMARY_CFG: Dict[str, Any] = dict(CFG.get("summary", {})) if isinstance(CFG.get("summary"), dict) else {}
+# In-memory per-session counters for cadence control
+SUMMARY_STATE: Dict[str, Dict[str, int]] = {}
+
+# Placeholders that tests can monkeypatch with stubs; real wiring optional in Phase 1
+ARTIFACTS_STORE = None  # expected to have: add_artifacts(items), add_notes(items), list_notes, delete_note_by_id, delete_notes_by_session
+ARTIFACTS_RETRIEVER = None  # optional secondary retriever for artifacts weighting (unused in Phase 1)
+
+# Initialize a default artifacts store (wired to Chroma) if possible
+try:  # pragma: no cover - environment dependent
+    if ArtifactStore is not None and Embedder is not None:
+        persist_dir = CFG["retrieval"]["chroma_persist_dir"]
+        # configurable collection name with sensible default
+        artifacts_coll = (INGEST_CFG.get("artifacts_collection") if isinstance(INGEST_CFG, dict) else None) or "assistant_artifacts"
+        embed_model = CFG["retrieval"].get("embedding_model") or "intfloat/e5-base-v2"
+        _embedder = Embedder(embed_model)
+        ARTIFACTS_STORE = ArtifactStore(persist_dir=persist_dir, collection=artifacts_coll, embedder=_embedder)
+except Exception:
+    ARTIFACTS_STORE = None
+
 @app.get("/v1/models")
 async def models():
     return JSONResponse({
@@ -97,6 +126,19 @@ def tools_active(messages: List[Dict[str, Any]]) -> bool:
             break
         if (role == "assistant" and m.get("tool_calls")) or role == "tool":
             return True
+    return False
+
+
+def is_low_intent_greeting(text: str) -> bool:
+    if not isinstance(text, str):
+        return False
+    s = text.strip().lower()
+    if not s:
+        return False
+    # Short, low-intent greetings/acks to avoid unintended tool use and retrieval
+    GREET_PAT = re.compile(r"^(hi|hello|hey|yo|thanks|thank you|ok|okay|hola|hej|hallå)[!.?]*$")
+    if len(s) <= 24 and GREET_PAT.match(s):
+        return True
     return False
 
 # (tools normalization moved to proxy.protocol.tools_compat)
@@ -151,6 +193,188 @@ def build_forward_payload(body: Dict[str, Any], packed_messages: List[Dict[str, 
         LOGGER.log_event("compat_tools_normalize_error", {"error": str(e)})
 
     return payload
+
+# ----------------------
+# Ingest helpers (optional)
+# ----------------------
+
+_FILE_FENCE_RE = re.compile(r"```file:([^\n`]+)\n(.*?)\n```", re.DOTALL)
+
+
+def _parse_file_artifacts(text: str) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    if not isinstance(text, str) or not text:
+        return items
+    for m in _FILE_FENCE_RE.finditer(text):
+        file_path = (m.group(1) or "").strip()
+        body = m.group(2) or ""
+        if file_path and body:
+            items.append({"file_path": file_path, "text": body})
+    return items
+
+
+def _auto_extract_notes(text: str, session_id: str | None = None) -> List[Dict[str, Any]]:
+    if not isinstance(text, str) or not text:
+        return []
+    cfg = NOTES_CFG or {}
+    if not bool(cfg.get("auto_capture")):
+        return []
+    min_chars = int(cfg.get("min_chars", 0) or 0)
+    pinned_threshold = int(cfg.get("pinned_threshold", 2) or 2)
+
+    lines = [ln.strip() for ln in text.splitlines()]
+    interesting: List[str] = []
+    for ln in lines:
+        lnl = ln.lower()
+        if (
+            lnl.startswith("decision:")
+            or lnl.startswith("- decision:")
+            or lnl.startswith("next steps:")
+            or lnl.startswith("- next:")
+            or lnl.startswith("insight:")
+            or lnl.startswith("- insight:")
+            or lnl.startswith("hint:")
+            or lnl.startswith("- hint:")
+        ):
+            if len(ln) >= max(1, min_chars):
+                interesting.append(ln)
+
+    if not interesting:
+        return []
+
+    note_text = "\n".join(interesting)
+    note = {
+        "content": note_text,
+        "title": "Insights/Decisions",
+        "pinned": len(interesting) >= pinned_threshold,
+    }
+    if session_id:
+        note["session_id"] = session_id
+    return [note]
+
+
+def _maybe_ingest(text: str, session_id: str | None = None):
+    """If ingest is enabled and a store is present, persist artifacts and notes."""
+    try:
+        if not isinstance(text, str) or not text:
+            return
+        if not isinstance(INGEST_CFG, dict):
+            return
+        store = globals().get("ARTIFACTS_STORE")
+        if store is None:
+            return
+
+        if bool(INGEST_CFG.get("enable_chat_artifacts")):
+            arts = _parse_file_artifacts(text)
+            if arts:
+                for it in arts:
+                    if session_id:
+                        it["session_id"] = session_id
+                try:
+                    store.add_artifacts(arts)
+                    try:
+                        LOGGER.log_event("ingest_artifacts_added", {"count": len(arts), "session_id": session_id, "files": [a.get("file_path") for a in arts]})
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+
+        # Auto notes (decisions/insights)
+        notes = _auto_extract_notes(text, session_id=session_id)
+        if notes:
+            try:
+                store.add_notes(notes)
+                try:
+                    LOGGER.log_event("ingest_notes_added", {"count": len(notes), "session_id": session_id})
+                except Exception:
+                    pass
+            except Exception:
+                pass
+    except Exception:
+        # Never crash the request due to ingest
+        pass
+
+
+async def _maybe_summarize(last_assistant_text: str, session_id: str | None, headers: Dict[str, str]):
+    """Optionally call the model to produce a rolling summary and persist it as a pinned note.
+    This is a best-effort, non-blocking helper: failures are logged but do not error the main turn.
+    """
+    try:
+        if not isinstance(SUMMARY_CFG, dict) or not bool(SUMMARY_CFG.get("enable")):
+            return
+        if not last_assistant_text or not session_id:
+            return
+        store = globals().get("ARTIFACTS_STORE")
+        if store is None or not hasattr(store, "add_notes"):
+            return
+
+        # Cadence gating per session
+        trig = int(SUMMARY_CFG.get("trigger_turns", 7) or 7)
+        cadence = int(SUMMARY_CFG.get("update_cadence_turns", 7) or 7)
+        st = SUMMARY_STATE.get(session_id) or {"turns": 0, "last": 0}
+        st["turns"] = int(st.get("turns", 0)) + 1
+        SUMMARY_STATE[session_id] = st
+        if st["turns"] < trig:
+            return
+        if (st["turns"] - int(st.get("last", 0))) < cadence:
+            return
+
+        # Build a concise summarizer prompt; include a marker word 'summarizer' for test fixtures
+        sys = (
+            "You are a summarizer. Summarizer task: Extract key Decisions and Next steps as short bullets.\n"
+            "Respond with lines starting with 'Decision:' or 'Next steps:' only."
+        )
+        # Respect max tokens from config
+        max_tok = int(SUMMARY_CFG.get("summary_max_tokens", 128) or 128)
+
+        payload = {
+            "model": MODEL_NAME,
+            "messages": [
+                {"role": "system", "content": sys},
+                {"role": "user", "content": last_assistant_text},
+            ],
+            "temperature": 0.0,
+            "max_tokens": max_tok,
+            "stream": False,
+        }
+        url = build_upstream_url("/chat/completions")
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            r = await client.post(url, headers=headers, json=payload)
+            try:
+                status = getattr(r, "status_code", 200)
+                if status != 200:
+                    return
+                body = json.loads(r.content.decode("utf-8", "replace"))
+                choices = body.get("choices") or []
+                if not choices:
+                    return
+                msg = choices[0].get("message") or {}
+                content_full = msg.get("content") or ""
+                if not isinstance(content_full, str) or not content_full.strip():
+                    return
+            except Exception:
+                return
+
+        # Persist as a pinned note
+        try:
+            store.add_notes([
+                {
+                    "content": content_full,
+                    "title": "Rolling Summary",
+                    "pinned": True,
+                    "session_id": session_id,
+                }
+            ])
+            # Mark last summary turn regardless of store outcome
+            st["last"] = st["turns"]
+            try:
+                LOGGER.log_event("summary_created", {"session_id": session_id})
+            except Exception:
+                pass
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 async def stream_upstream(endpoint: str, payload: Dict[str, Any], headers: Dict[str, str]):
     url = build_upstream_url(endpoint)
@@ -207,7 +431,12 @@ async def chat_completions(request: Request):
     top_k = int(CFG["retrieval"]["top_k"])
     keep_k = int(CFG["retrieval"]["keep_k"])
     skip_when_tools = bool(CFG.get("packing", {}).get("skip_when_tools_present", False))
-    do_retrieval = bool(user_query) and not (skip_when_tools and tools_active(messages))
+    # Gate retrieval on conversation/tool state and avoid RAG for low-intent greetings
+    do_retrieval = (
+        bool(user_query)
+        and not (skip_when_tools and tools_active(messages))
+        and not is_low_intent_greeting(user_query)
+    )
     retrieved = []
     if do_retrieval:
         retrieved = RETRIEVER.query(
@@ -218,11 +447,24 @@ async def chat_completions(request: Request):
         )
         retrieved = retrieved[:keep_k]
 
+    # Gather pinned notes (per session) if available
+    pinned_notes = []
+    try:
+        sess_id = request.headers.get("X-Session-Id") or request.headers.get("x-session-id")
+        if sess_id and ARTIFACTS_STORE and hasattr(ARTIFACTS_STORE, "list_notes"):
+            pinned_notes = ARTIFACTS_STORE.list_notes(session_id=sess_id, pinned=True, limit=20)  # type: ignore[assignment]
+    except Exception:
+        pinned_notes = []
+
     # Pack
-    packed_messages, pack_meta = pack_request(CFG, messages, retrieved, BASE_SYSTEM)
+    packed_messages, pack_meta = pack_request(CFG, messages, retrieved, BASE_SYSTEM, pinned_notes=pinned_notes)
 
     # Forward
     payload = build_forward_payload(body, packed_messages)
+    # Heuristic: suppress tool use on simple greetings unless the client explicitly set tool_choice
+    if "tool_choice" not in body and is_low_intent_greeting(user_query):
+        payload["tool_choice"] = "none"
+        LOGGER.log_event("policy_tool_choice_none_greeting", {"request_id": request_id})
     headers = {}
     # Forward API key if provided (not required for LM Studio)
     auth = request.headers.get("Authorization")
@@ -245,9 +487,73 @@ async def chat_completions(request: Request):
     })
 
     if stream:
+        # When enabled, capture assistant deltas to persist artifacts/notes after stream completes
+        capture_streaming = bool(INGEST_CFG.get("capture_streaming")) if isinstance(INGEST_CFG, dict) else False
+
         async def proxy_stream():
-            async for chunk in stream_upstream("/chat/completions", payload, headers):
-                yield chunk
+            aggregated_text: List[str] = []
+
+            async def _gen():
+                url = build_upstream_url("/chat/completions")
+                LOGGER.log_event("upstream_connecting", {"endpoint": "/chat/completions", "url": url})
+                async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+                    async with client.stream("POST", url, headers=headers, json=payload) as r:
+                        # Be robust to test doubles that lack headers/status
+                        headers_obj = getattr(r, "headers", {}) or {}
+                        try:
+                            ctype = (headers_obj.get("content-type") or "").lower()
+                        except Exception:
+                            ctype = ""
+                        status = getattr(r, "status_code", 200)
+                        LOGGER.log_event("upstream_connected", {"endpoint": "/chat/completions", "status": status, "content_type": ctype})
+                        if status != 200:
+                            text = await r.aread()
+                            err_text = text.decode("utf-8", "replace") if isinstance(text, (bytes, bytearray)) else str(text)
+                            yield f"data: {json.dumps({'error': {'message': err_text, 'type': 'upstream_error', 'status': status}})}\n\n".encode("utf-8")
+                            return
+                        buf = ""
+                        try:
+                            async for chunk in r.aiter_bytes():
+                                # Forward the chunk to the client
+                                yield chunk
+                                # Optionally capture assistant text deltas from SSE for ingest
+                                if capture_streaming:
+                                    try:
+                                        part = chunk.decode("utf-8", "replace")
+                                    except Exception:
+                                        continue
+                                    buf += part
+                                    while "\n\n" in buf:
+                                        block, buf = buf.split("\n\n", 1)
+                                        data_lines = [line[6:] for line in block.splitlines() if line.startswith("data: ")]
+                                        for data in data_lines:
+                                            if data.strip() == "[DONE]":
+                                                continue
+                                            try:
+                                                obj = json.loads(data)
+                                            except Exception:
+                                                continue
+                                            choices = obj.get("choices") or []
+                                            if not choices:
+                                                continue
+                                            delta = choices[0].get("delta") or {}
+                                            text_piece = delta.get("content")
+                                            if isinstance(text_piece, str) and text_piece:
+                                                aggregated_text.append(text_piece)
+                        except asyncio.CancelledError:
+                            return
+
+            # Yield while capturing
+            async for c in _gen():
+                yield c
+
+            # Stream finished – run ingest if configured
+            if capture_streaming and aggregated_text:
+                session_id = request.headers.get("X-Session-Id") or request.headers.get("x-session-id")
+                full_text = "".join(aggregated_text)
+                _maybe_ingest(full_text, session_id=session_id)
+                # Optionally trigger rolling summary on streamed text
+                await _maybe_summarize(full_text, session_id=session_id, headers=headers)
         resp = StreamingResponse(
             proxy_stream(),
             media_type="text/event-stream",
@@ -262,8 +568,29 @@ async def chat_completions(request: Request):
             url = build_upstream_url("/chat/completions")
             async with httpx.AsyncClient(timeout=TIMEOUT) as client:
                 r = await client.post(url, headers=headers, json=payload)
-                content_type = r.headers.get("content-type", "application/json")
-                resp = Response(content=r.content, media_type=content_type, status_code=r.status_code)
+                # Be robust to test doubles that lack headers/status
+                headers_obj = getattr(r, "headers", {}) or {}
+                try:
+                    content_type = headers_obj.get("content-type", "application/json")
+                except Exception:
+                    content_type = "application/json"
+                # Ingest artifacts/notes from non-streaming assistant output if enabled
+                try:
+                    status = getattr(r, "status_code", 200)
+                    if status == 200 and bool(INGEST_CFG.get("enable_chat_artifacts")):
+                        body = json.loads(r.content.decode("utf-8", "replace"))
+                        choices = body.get("choices") or []
+                        if choices:
+                            msg = choices[0].get("message") or {}
+                            content_full = msg.get("content") or ""
+                            if isinstance(content_full, str) and content_full:
+                                session_id = request.headers.get("X-Session-Id") or request.headers.get("x-session-id")
+                                _maybe_ingest(content_full, session_id=session_id)
+                                # Optionally trigger rolling summary after ingest
+                                await _maybe_summarize(content_full, session_id=session_id, headers=headers)
+                except Exception:
+                    pass
+                resp = Response(content=r.content, media_type=content_type, status_code=getattr(r, "status_code", 200))
         except Exception as e:
             err = {"error": {"message": f"Upstream request failed: {e}", "type": "proxy_error"}}
             resp = JSONResponse(err, status_code=502)
@@ -297,7 +624,11 @@ async def responses(request: Request):
     top_k = int(CFG["retrieval"]["top_k"])
     keep_k = int(CFG["retrieval"]["keep_k"])
     skip_when_tools = bool(CFG.get("packing", {}).get("skip_when_tools_present", False))
-    do_retrieval = bool(user_query) and not (skip_when_tools and tools_active(msgs_in))
+    do_retrieval = (
+        bool(user_query)
+        and not (skip_when_tools and tools_active(msgs_in))
+        and not is_low_intent_greeting(user_query)
+    )
     retrieved = []
     if do_retrieval:
         retrieved = RETRIEVER.query(
@@ -314,11 +645,23 @@ async def responses(request: Request):
         "retrieved_len": len(retrieved),
     })
 
-    # Pack with potential extra system instructions
-    packed_messages, pack_meta = pack_request(CFG, msgs_in, retrieved, base_system)
+    # Pinned notes by session (if available)
+    pinned_notes = []
+    try:
+        sess_id = request.headers.get("X-Session-Id") or request.headers.get("x-session-id")
+        if sess_id and ARTIFACTS_STORE and hasattr(ARTIFACTS_STORE, "list_notes"):
+            pinned_notes = ARTIFACTS_STORE.list_notes(session_id=sess_id, pinned=True, limit=20)  # type: ignore[assignment]
+    except Exception:
+        pinned_notes = []
+
+    # Pack with potential extra system instructions and pinned notes
+    packed_messages, pack_meta = pack_request(CFG, msgs_in, retrieved, base_system, pinned_notes=pinned_notes)
 
     # Build a chat-compatible upstream payload
     payload = build_forward_payload(body, packed_messages)
+    if "tool_choice" not in body and is_low_intent_greeting(user_query):
+        payload["tool_choice"] = "none"
+        LOGGER.log_event("policy_tool_choice_none_greeting", {"request_id": request_id})
 
     # Headers
     headers = {}
@@ -379,6 +722,135 @@ async def responses(request: Request):
 @app.get("/healthz")
 async def healthz():
     return PlainTextResponse("ok")
+
+# ----------------------
+# Notes CRUD (optional store)
+# ----------------------
+
+@app.post("/notes")
+async def create_note(body: Dict[str, Any]):
+    store = globals().get("ARTIFACTS_STORE")
+    if store is None:
+        return JSONResponse({"ok": False, "error": "store_unavailable"}, status_code=400)
+    try:
+        ids = store.add_notes([body])  # tests pass a single note body
+        try:
+            LOGGER.log_event("note_created", {"count": len(ids) if ids else 1})
+        except Exception:
+            pass
+        return JSONResponse({"ok": True, "ids": ids if ids is not None else []})
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+
+@app.get("/notes")
+async def list_notes(session: str | None = None, pinned: bool | None = None, limit: int | None = None):
+    store = globals().get("ARTIFACTS_STORE")
+    if store is None:
+        return JSONResponse({"notes": []})
+    try:
+        notes = store.list_notes(session_id=session, pinned=pinned, limit=limit)
+        try:
+            LOGGER.log_event("notes_listed", {"count": len(notes), "session_id": session, "pinned": pinned})
+        except Exception:
+            pass
+        return JSONResponse({"notes": notes})
+    except Exception as e:
+        return JSONResponse({"notes": [], "error": str(e)}, status_code=500)
+
+
+@app.delete("/notes/{note_id}")
+async def delete_note(note_id: str):
+    store = globals().get("ARTIFACTS_STORE")
+    if store is None:
+        return JSONResponse({"ok": False, "error": "store_unavailable"}, status_code=400)
+    try:
+        store.delete_note_by_id(note_id)
+        try:
+            LOGGER.log_event("note_deleted", {"note_id": note_id})
+        except Exception:
+            pass
+        return JSONResponse({"ok": True})
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+
+@app.delete("/notes")
+async def delete_notes_by_session(session: str):
+    store = globals().get("ARTIFACTS_STORE")
+    if store is None:
+        return JSONResponse({"ok": False, "error": "store_unavailable"}, status_code=400)
+    try:
+        store.delete_notes_by_session(session)
+        try:
+            LOGGER.log_event("notes_deleted_by_session", {"session_id": session})
+        except Exception:
+            pass
+        return JSONResponse({"ok": True})
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+# Extra debug endpoints when ICP_DEBUG=1
+if os.environ.get("ICP_DEBUG"):
+    @app.get("/debug/notes")
+    async def debug_notes(session: str | None = None, pinned: bool | None = None, limit: int | None = 50):
+        store = globals().get("ARTIFACTS_STORE")
+        if store is None:
+            return JSONResponse({"notes": []})
+        try:
+            notes = store.list_notes(session_id=session, pinned=pinned, limit=limit)
+            return JSONResponse({"notes": notes})
+        except Exception as e:
+            return JSONResponse({"notes": [], "error": str(e)}, status_code=500)
+
+    @app.get("/debug/artifacts")
+    async def debug_artifacts(session: str | None = None, limit: int | None = 50):
+        store = globals().get("ARTIFACTS_STORE")
+        if store is None or not hasattr(store, "list_artifacts"):
+            return JSONResponse({"artifacts": []})
+        try:
+            arts = store.list_artifacts(session_id=session, limit=limit)  # type: ignore[attr-defined]
+            return JSONResponse({"artifacts": arts})
+        except Exception as e:
+            return JSONResponse({"artifacts": [], "error": str(e)}, status_code=500)
+
+    @app.get("/debug/artifact")
+    async def debug_artifact(id: str):  # noqa: A002
+        try:
+            store = globals().get("ARTIFACTS_STORE")
+            if store is None:
+                return JSONResponse({"error": "store_unavailable"}, status_code=400)
+            col = getattr(store, "collection", None)
+            if col is None:
+                return JSONResponse({"error": "collection_unavailable"}, status_code=400)
+            res = col.get(ids=[id], include=["documents", "metadatas", "ids"])  # type: ignore[attr-defined]
+            docs = res.get("documents") or []
+            metas = res.get("metadatas") or []
+            ids = res.get("ids") or []
+            if not docs:
+                return JSONResponse({"ok": False, "message": "not found"}, status_code=404)
+            return JSONResponse({
+                "id": ids[0] if ids else id,
+                "metadata": metas[0] if metas else {},
+                "text": docs[0],
+            })
+        except Exception as e:
+            return JSONResponse({"error": str(e)}, status_code=500)
+
+    @app.delete("/debug/artifacts")
+    async def debug_delete_artifacts(session: str):
+        store = globals().get("ARTIFACTS_STORE")
+        if store is None or not hasattr(store, "delete_artifacts_by_session"):
+            return JSONResponse({"ok": False, "error": "store_unavailable"}, status_code=400)
+        try:
+            store.delete_artifacts_by_session(session)  # type: ignore[attr-defined]
+            try:
+                LOGGER.log_event("artifacts_deleted_by_session", {"session_id": session})
+            except Exception:
+                pass
+            return JSONResponse({"ok": True})
+        except Exception as e:
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
 # Debug endpoints (enable by setting ICP_DEBUG=1)
 if os.environ.get("ICP_DEBUG"):

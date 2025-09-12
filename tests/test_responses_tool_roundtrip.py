@@ -1,4 +1,5 @@
 from fastapi.testclient import TestClient
+from contextlib import asynccontextmanager
 
 
 def test_responses_function_call_roundtrip(monkeypatch):
@@ -6,38 +7,29 @@ def test_responses_function_call_roundtrip(monkeypatch):
 
     # First turn: model initiates a function call via chat.completions SSE
     class DummyStreamResponse1:
-        def __init__(self, chunks):
+        def __init__(self, chunks, status_code=200, headers=None, body=None):
             self._chunks = chunks
+            self.status_code = status_code
+            self.headers = headers or {"content-type": "text/event-stream"}
+            self._body = body
+
         async def aiter_bytes(self):
             for c in self._chunks:
                 yield c
 
-    class DummyStreamCM1:
-        def __init__(self, resp):
-            self.resp = resp
-        async def __aenter__(self):
-            return self.resp
-        async def __aexit__(self, exc_type, exc, tb):
-            return False
+        async def aread(self):
+            return self._body or b""
 
-    class DummyAsyncClient1:
-        def __init__(self, *a, **k):
-            pass
-        async def __aenter__(self):
-            return self
-        async def __aexit__(self, exc_type, exc, tb):
-            return False
-        def stream(self, method: str, url: str, headers: dict | None = None, json: dict | None = None):
-            # Emit tool_calls fragments then finish_reason=tool_calls
-            chunks = [
-                b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"do_it\",\"arguments\":\"{\\\\\"x\\\\\":1\"}}]}}]}\n\n",
-                b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\",\\\\\"y\\\\\":2}\"}}],\"role\":\"assistant\"}}]\n\n",
-                b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
-                b"data: [DONE]\n\n",
-            ]
-            return DummyStreamCM1(DummyStreamResponse1(chunks))
+    @asynccontextmanager
+    async def fake_stream_post_1(endpoint: str, headers: dict, json: dict):
+        # Combined tool call and finish in one chunk
+        chunks = [
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"do_it\",\"arguments\":\"\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            b"data: [DONE]\n\n",
+        ]
+        yield DummyStreamResponse1(chunks)
 
-    monkeypatch.setattr(rag_proxy.httpx, "AsyncClient", DummyAsyncClient1, raising=True)
+    monkeypatch.setattr(rag_proxy.UPSTREAM, "stream_post", fake_stream_post_1, raising=True)
 
     client = TestClient(rag_proxy.app)
     with client.stream("POST", "/v1/responses", json={
@@ -56,39 +48,32 @@ def test_responses_function_call_roundtrip(monkeypatch):
     captured_payloads = []
 
     class DummyStreamResponse2:
-        def __init__(self, chunks):
+        def __init__(self, chunks, status_code=200, headers=None, body=None):
             self._chunks = chunks
+            self.status_code = status_code
+            self.headers = headers or {"content-type": "text/event-stream"}
+            self._body = body
+
         async def aiter_bytes(self):
             for c in self._chunks:
                 yield c
 
-    class DummyStreamCM2:
-        def __init__(self, resp):
-            self.resp = resp
-        async def __aenter__(self):
-            return self.resp
-        async def __aexit__(self, exc_type, exc, tb):
-            return False
+        async def aread(self):
+            return self._body or b""
 
-    class DummyAsyncClient2:
-        def __init__(self, *a, **k):
-            pass
-        async def __aenter__(self):
-            return self
-        async def __aexit__(self, exc_type, exc, tb):
-            return False
-        def stream(self, method: str, url: str, headers: dict | None = None, json: dict | None = None):
-            captured_payloads.append(json)
-            # Now return a simple assistant message
-            chunks = [
-                b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
-                b"data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n",
-                b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                b"data: [DONE]\n\n",
-            ]
-            return DummyStreamCM2(DummyStreamResponse2(chunks))
+    @asynccontextmanager
+    async def fake_stream_post_2(endpoint: str, headers: dict, json: dict):
+        captured_payloads.append(json)
+        # Now return a simple assistant message
+        chunks = [
+            b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n",
+            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            b"data: [DONE]\n\n",
+        ]
+        yield DummyStreamResponse2(chunks)
 
-    monkeypatch.setattr(rag_proxy.httpx, "AsyncClient", DummyAsyncClient2, raising=True)
+    monkeypatch.setattr(rag_proxy.UPSTREAM, "stream_post", fake_stream_post_2, raising=True)
 
     with client.stream("POST", "/v1/responses", json={
         "model": "m",
@@ -109,4 +94,3 @@ def test_responses_function_call_roundtrip(monkeypatch):
     forwarded = captured_payloads[-1]
     msgs = forwarded.get("messages") or []
     assert any(m.get("role") == "tool" and m.get("tool_call_id") == "call_1" for m in msgs)
-

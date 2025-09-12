@@ -1,4 +1,4 @@
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Tuple, Optional
 try:
     import tiktoken
     _ENC = tiktoken.get_encoding("cl100k_base")
@@ -141,11 +141,42 @@ def build_retrieval_block(chunks: List[Dict[str, Any]], cap_tokens: int) -> Tupl
         kept_ids.append(ch.get("id") or ch.get("chunk_id") or f"{ch.get('file_path')}:{ch.get('start_line')}-{ch.get('end_line')}")
     return ("\n".join(out_lines) if out_lines else ""), kept_ids, used
 
+
+def build_pinned_block(notes: List[Dict[str, Any]], cap_tokens: int) -> Tuple[str, List[str], int]:
+    """
+    Build a compact block for pinned notes (decisions/insights). Returns (text, kept_ids, tokens).
+    """
+    if not notes or cap_tokens <= 0:
+        return "", [], 0
+    out_lines: List[str] = []
+    kept_ids: List[str] = []
+    used = 0
+    header = "### Pinned Notes\nKey decisions and next steps to preserve across turns.\n\n"
+    used += count_tokens(header)
+    if used >= cap_tokens:
+        return "", [], 0
+    out_lines.append(header)
+    for n in notes:
+        text = str(n.get("text") or n.get("content") or "").strip()
+        if not text:
+            continue
+        bullet = f"- {text}\n"
+        tok = count_tokens(bullet)
+        if used + tok > cap_tokens:
+            break
+        out_lines.append(bullet)
+        used += tok
+        nid = n.get("id") or n.get("note_id")
+        if isinstance(nid, str):
+            kept_ids.append(nid)
+    return ("".join(out_lines) if out_lines else ""), kept_ids, used
+
 def pack_request(
     cfg: Dict[str, Any],
     incoming_messages: List[Dict[str, str]],
     retrieved_chunks: List[Dict[str, Any]],
-    base_system_prompt: str
+    base_system_prompt: str,
+    pinned_notes: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, str]], Dict[str, Any]]:
     """
     Return (packed_messages, pack_meta)
@@ -154,6 +185,7 @@ def pack_request(
     sys_cap = int(budgets["system_tokens_cap"])
     hist_cap = int(budgets["history_tokens_cap"])
     ret_cap = int(budgets["retrieved_tokens_cap"])
+    pin_cap = int(budgets.get("pinned_tokens_cap", 0) or 0)
     max_input = int(budgets["max_input_tokens"])
     margin = int(budgets["margin_tokens"])
 
@@ -176,13 +208,21 @@ def pack_request(
     retrieval_msg = None
     kept_ids: List[str] = []
     ret_tokens = 0
+    # Pinned notes (optional block)
+    pinned_msg = None
+    pinned_ids: List[str] = []
+    pinned_tokens = 0
+    if pin_cap > 0 and pinned_notes:
+        pin_block, pinned_ids, pinned_tokens = build_pinned_block(pinned_notes, pin_cap)
+        if pin_block:
+            pinned_msg = {"role": "system", "content": pin_block}
     if use_retrieval:
         retrieval_block, kept_ids, ret_tokens = build_retrieval_block(retrieved_chunks, ret_cap)
         if retrieval_block:
             retrieval_msg = {"role": "system", "content": retrieval_block}
 
     # Combine
-    packed = [system_msg] + ([retrieval_msg] if retrieval_msg else []) + history
+    packed = [system_msg] + ([pinned_msg] if pinned_msg else []) + ([retrieval_msg] if retrieval_msg else []) + history
 
     # Final clamp: ensure overall <= max_input - margin
     def total_tokens(msgs: List[Dict[str, Any]]) -> int:
@@ -190,7 +230,31 @@ def pack_request(
 
     hard_cap = max(1, max_input - margin)
 
-    # 1) Shave retrieval first by progressively keeping fewer chunks
+    # 1) Shave pinned notes first (reduce bullets) if over cap
+    def total_tokens(msgs: List[Dict[str, Any]]) -> int:
+        return sum(msg_token_estimate(m) for m in msgs)
+
+    hard_cap = max(1, max_input - margin)
+
+    if pinned_msg and total_tokens(packed) > hard_cap and pin_cap > 0 and pinned_notes:
+        # progressively drop bullets
+        k = len(pinned_notes)
+        while k > 0 and total_tokens(packed) > hard_cap:
+            k -= 1
+            block, pinned_ids2, pinned_tokens2 = build_pinned_block(pinned_notes[:k], pin_cap)
+            if block:
+                pinned_msg["content"] = block
+                pinned_ids = pinned_ids2
+                pinned_tokens = pinned_tokens2
+            else:
+                # remove pinned entirely
+                packed = [system_msg] + ([retrieval_msg] if retrieval_msg else []) + history
+                pinned_msg = None
+                pinned_ids = []
+                pinned_tokens = 0
+                break
+
+    # 2) Shave retrieval next by progressively keeping fewer chunks
     if retrieval_msg and total_tokens(packed) > hard_cap:
         # Gradually reduce number of chunks used in the retrieval block
         k = len(retrieved_chunks)
@@ -203,25 +267,26 @@ def pack_request(
                 ret_tokens = ret_tokens2
             else:
                 # Remove the retrieval message entirely
-                packed = [system_msg] + history
+                packed = [system_msg] + ([pinned_msg] if pinned_msg else []) + history
                 retrieval_msg = None
                 kept_ids = []
                 ret_tokens = 0
                 break
 
-    # 2) If still too big, drop oldest history segments
+    # 3) If still too big, drop oldest history segments
     if total_tokens(packed) > hard_cap and history:
         segs = segment_history(history)
-        while segs and total_tokens([system_msg] + ([retrieval_msg] if retrieval_msg else []) + flatten(segs)) > hard_cap:
+        while segs and total_tokens([system_msg] + ([pinned_msg] if pinned_msg else []) + ([retrieval_msg] if retrieval_msg else []) + flatten(segs)) > hard_cap:
             # drop the oldest segment
             segs.pop(0)
         history = flatten(segs)
-        packed = [system_msg] + ([retrieval_msg] if retrieval_msg else []) + history
+        packed = [system_msg] + ([pinned_msg] if pinned_msg else []) + ([retrieval_msg] if retrieval_msg else []) + history
 
     meta = {
         "kept_retrieval_ids": kept_ids,
         "retrieval_tokens": ret_tokens,
         "input_tokens_est": total_tokens(packed),
         "skipped_retrieval_due_to_tools": bool(retrieved_chunks) and not use_retrieval,
+        "pinned_tokens": pinned_tokens,
     }
     return packed, meta

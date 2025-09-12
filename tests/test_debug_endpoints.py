@@ -2,10 +2,11 @@ from fastapi.testclient import TestClient
 
 
 def test_debug_retrieval_and_chunk(monkeypatch):
-    from proxy import rag_proxy
-
-    # Enable debug endpoints
+    # Enable debug endpoints before importing the module so routes register
     monkeypatch.setenv("ICP_DEBUG", "1")
+    import importlib
+    import proxy.rag_proxy as rag_proxy
+    rag_proxy = importlib.reload(rag_proxy)
 
     class StubCollection:
         def __init__(self):
@@ -65,4 +66,3 @@ def test_debug_retrieval_and_chunk(monkeypatch):
     data = r.json()
     assert data["id"] == "x.py:1-2"
     assert "print('x')" in data["text"]
-

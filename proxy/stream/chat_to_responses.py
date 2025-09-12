@@ -144,16 +144,30 @@ async def translate_httpx_stream_to_responses(
 
                 finish = choices[0].get("finish_reason")
                 if isinstance(finish, str) and finish:
-                    if finish == "tool_calls" and tool_call_state["active"]:
-                        item = {
-                            "type": "function_call",
-                            "name": tool_call_state["name"] or "",
-                            "arguments": "".join(tool_call_state["args"]),
-                            "call_id": tool_call_state["call_id"] or "",
-                        }
-                        yield b"event: response.output_item.done\n"
-                        yield f"data: {json.dumps({'type': 'response.output_item.done', 'item': item})}\n\n".encode("utf-8")
-                        emitted_final_item = True
+                    if finish == "tool_calls":
+                        # Prefer accumulated state; if not present, try to read from this delta
+                        if not tool_call_state["active"]:
+                            tcs_now = delta.get("tool_calls")
+                            if isinstance(tcs_now, list) and tcs_now:
+                                tc = tcs_now[0] or {}
+                                tool_call_state["active"] = True
+                                tool_call_state["call_id"] = tc.get("id") or tool_call_state["call_id"]
+                                fn_now = tc.get("function") or {}
+                                tool_call_state["name"] = fn_now.get("name") or tool_call_state["name"]
+                                args_now = fn_now.get("arguments")
+                                if isinstance(args_now, str) and args_now:
+                                    tool_call_state["args"].append(args_now)
+
+                        if tool_call_state["active"]:
+                            item = {
+                                "type": "function_call",
+                                "name": tool_call_state["name"] or "",
+                                "arguments": "".join(tool_call_state["args"]),
+                                "call_id": tool_call_state["call_id"] or "",
+                            }
+                            yield b"event: response.output_item.done\n"
+                            yield f"data: {json.dumps({'type': 'response.output_item.done', 'item': item})}\n\n".encode("utf-8")
+                            emitted_final_item = True
                     elif finish == "stop":
                         if assistant_agg and not emitted_final_item:
                             item = {
@@ -164,4 +178,3 @@ async def translate_httpx_stream_to_responses(
                             yield b"event: response.output_item.done\n"
                             yield f"data: {json.dumps({'type': 'response.output_item.done', 'item': item})}\n\n".encode("utf-8")
                             emitted_final_item = True
-
